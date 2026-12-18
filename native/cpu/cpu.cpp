@@ -21,16 +21,19 @@
 #include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXCore/Utils/LogManager.h>
 
+#include <asm/hwcap.h>
 #include <asm/sigcontext.h>
 #include <cerrno>
 #include <cstring>
 #include <string>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
 #include "hw/xbox/hle/prop.h"
 #endif
 #include <ucontext.h>
+#include <unistd.h>
 
 static_assert(NC_SYSOP_CPUID == static_cast<int>(FEXCore::Core::SystemOpKind::Cpuid));
 static_assert(NC_SYSOP_OTHER == static_cast<int>(FEXCore::Core::SystemOpKind::Other));
@@ -111,6 +114,186 @@ uint64_t TscRatioQ32() {
   uint64_t Freq;
   asm volatile("mrs %0, cntfrq_el0" : "=r"(Freq));
   return static_cast<uint64_t>((static_cast<unsigned __int128>(733'333'333) << 32) / Freq);
+}
+
+// FEX::FetchHostFeatures() reads EL1 ID_AA64* / MIDR_EL1 registers directly
+// via MRS, which traps to SIGILL on Linux < 4.11 (no HWCAP_CPUID emulation,
+// e.g. Snapdragon 845 devices on kernel 4.9). Fall back to AT_HWCAP/AT_HWCAP2,
+// EL0-readable CTR_EL0/DCZID_EL0, and sysfs MIDR_EL1 when HWCAP_CPUID is absent.
+class AuxvCPUFeatures final : public FEX::CPUFeatures {
+public:
+  AuxvCPUFeatures(unsigned long Hwcap, unsigned long Hwcap2) {
+    struct MapEntry {
+      unsigned long Flag;
+      Feature Feat;
+    };
+    static constexpr MapEntry HwcapMap[] = {
+#ifdef HWCAP_FP
+      {HWCAP_FP, Feature::FP},
+#endif
+#ifdef HWCAP_ASIMD
+      {HWCAP_ASIMD, Feature::ASIMD},
+#endif
+#ifdef HWCAP_AES
+      {HWCAP_AES, Feature::AES},
+#endif
+#ifdef HWCAP_PMULL
+      {HWCAP_PMULL, Feature::PMULL},
+#endif
+#ifdef HWCAP_SHA1
+      {HWCAP_SHA1, Feature::SHA1},
+#endif
+#ifdef HWCAP_SHA2
+      {HWCAP_SHA2, Feature::SHA2},
+#endif
+#ifdef HWCAP_CRC32
+      {HWCAP_CRC32, Feature::CRC32},
+#endif
+#ifdef HWCAP_ATOMICS
+      {HWCAP_ATOMICS, Feature::LSE},
+#endif
+#ifdef HWCAP_FPHP
+      {HWCAP_FPHP, Feature::FP16},
+#endif
+#ifdef HWCAP_ASIMDHP
+      {HWCAP_ASIMDHP, Feature::ASIMD16},
+#endif
+#ifdef HWCAP_ASIMDRDM
+      {HWCAP_ASIMDRDM, Feature::RDM},
+#endif
+#ifdef HWCAP_JSCVT
+      {HWCAP_JSCVT, Feature::JSCVT},
+#endif
+#ifdef HWCAP_FCMA
+      {HWCAP_FCMA, Feature::FCMA},
+#endif
+#ifdef HWCAP_LRCPC
+      {HWCAP_LRCPC, Feature::LRCPC},
+#endif
+#ifdef HWCAP_DCPOP
+      {HWCAP_DCPOP, Feature::DPB},
+#endif
+#ifdef HWCAP_SHA3
+      {HWCAP_SHA3, Feature::SHA3},
+#endif
+#ifdef HWCAP_SM3
+      {HWCAP_SM3, Feature::SM3},
+#endif
+#ifdef HWCAP_SM4
+      {HWCAP_SM4, Feature::SM4},
+#endif
+#ifdef HWCAP_ASIMDDP
+      {HWCAP_ASIMDDP, Feature::DotProd},
+#endif
+#ifdef HWCAP_SHA512
+      {HWCAP_SHA512, Feature::SHA512},
+#endif
+#ifdef HWCAP_SVE
+      {HWCAP_SVE, Feature::SVE},
+#endif
+#ifdef HWCAP_DIT
+      {HWCAP_DIT, Feature::DIT},
+#endif
+#ifdef HWCAP_USCAT
+      {HWCAP_USCAT, Feature::LSE2},
+#endif
+#ifdef HWCAP_ILRCPC
+      {HWCAP_ILRCPC, Feature::LRCPC2},
+#endif
+#ifdef HWCAP_FLAGM
+      {HWCAP_FLAGM, Feature::FlagM},
+#endif
+#ifdef HWCAP_SSBS
+      {HWCAP_SSBS, Feature::SSBS},
+#endif
+#ifdef HWCAP_SB
+      {HWCAP_SB, Feature::SB},
+#endif
+    };
+    for (const auto& E : HwcapMap) {
+      if (Hwcap & E.Flag) {
+        SetFeature(E.Feat);
+      }
+    }
+
+    static constexpr MapEntry Hwcap2Map[] = {
+#ifdef HWCAP2_FLAGM2
+      {HWCAP2_FLAGM2, Feature::FlagM2},
+#endif
+#ifdef HWCAP2_FRINT
+      {HWCAP2_FRINT, Feature::FRINTTS},
+#endif
+#ifdef HWCAP2_SVE2
+      {HWCAP2_SVE2, Feature::SVE2},
+#endif
+#ifdef HWCAP2_SVEBITPERM
+      {HWCAP2_SVEBITPERM, Feature::SVE_BitPerm},
+#endif
+#ifdef HWCAP2_BF16
+      {HWCAP2_BF16, Feature::BF16},
+#endif
+#ifdef HWCAP2_I8MM
+      {HWCAP2_I8MM, Feature::I8MM},
+#endif
+#ifdef HWCAP2_RNG
+      {HWCAP2_RNG, Feature::RNDR},
+#endif
+#ifdef HWCAP2_ECV
+      {HWCAP2_ECV, Feature::ECV},
+#endif
+#ifdef HWCAP2_AFP
+      {HWCAP2_AFP, Feature::AFP},
+#endif
+#ifdef HWCAP2_RPRES
+      {HWCAP2_RPRES, Feature::RPRES},
+#endif
+#ifdef HWCAP2_MOPS
+      {HWCAP2_MOPS, Feature::MOPS},
+#endif
+#ifdef HWCAP2_CSSC
+      {HWCAP2_CSSC, Feature::CSSC},
+#endif
+    };
+    for (const auto& E : Hwcap2Map) {
+      if (Hwcap2 & E.Flag) {
+        SetFeature(E.Feat);
+      }
+    }
+
+    uint64_t Dczid = 0;
+    asm volatile("mrs %0, dczid_el0" : "=r"(Dczid));
+    DCZID.SetReg(Dczid);
+  }
+};
+
+FEXCore::HostFeatures DetectHostFeatures() {
+#ifdef HWCAP_CPUID
+  const unsigned long Hwcap = getauxval(AT_HWCAP);
+  if (Hwcap & HWCAP_CPUID) {
+    return FEX::FetchHostFeatures();
+  }
+#ifdef AT_HWCAP2
+  const unsigned long Hwcap2 = getauxval(AT_HWCAP2);
+#else
+  const unsigned long Hwcap2 = 0;
+#endif
+  nc_log("hakuX-native", "cpu: kernel lacks HWCAP_CPUID (hwcap=%lx); using auxv host features", Hwcap);
+  AuxvCPUFeatures Features {Hwcap, Hwcap2};
+  uint64_t Ctr = 0;
+  asm volatile("mrs %0, ctr_el0" : "=r"(Ctr));
+
+  FEXCore::HostFeatures HostFeatures {};
+  FEX::FillMIDRInformationViaLinux(&HostFeatures);
+  const uint64_t Midr = HostFeatures.CPUMIDRs.empty() ? 0 : HostFeatures.CPUMIDRs[0];
+  FEX::FetchHostFeatures(Features, HostFeatures, true, Ctr, Midr);
+
+  HostFeatures.SupportsCPUIndexInTPIDRRO = false;
+  HostFeatures.HostType = FEXCore::HostFeatures::HostTypeEnum::Linux;
+  HostFeatures.ProcessPID = ::getpid();
+  return HostFeatures;
+#else
+  return FEX::FetchHostFeatures();
+#endif
 }
 
 } // namespace
@@ -331,7 +514,7 @@ extern "C" NcCpu* nc_cpu_create(const NcCpuConfig* cfg, uint32_t fs_base) {
   auto* Cpu = new NcCpu {};
   Cpu->Sys.Cfg = *cfg;
   Cpu->X87Watch = !x87_full && !x87_pc_off;
-  Cpu->CTX = FEXCore::Context::Context::CreateNewContext(FEX::FetchHostFeatures());
+  Cpu->CTX = FEXCore::Context::Context::CreateNewContext(DetectHostFeatures());
   Cpu->CTX->SetSignalDelegator(&Cpu->Sig);
   Cpu->CTX->SetSyscallHandler(&Cpu->Sys);
   Cpu->CTX->SetGuestMemoryBase(reinterpret_cast<uint64_t>(cfg->membase));
